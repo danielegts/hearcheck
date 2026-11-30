@@ -20,9 +20,9 @@ import java.util.zip.ZipOutputStream;
 final class TestArchive {
     private static final String ENTRY = "hearcheck.dat";
     private static final int MAGIC = 0x48435243; // HCRC
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
-    private static final int MAX_FIELDS = Signal.HZ.length * 2 * 8 + 4;
+    private static final int MAX_FIELDS = Signal.HZ.length * 2 * 9 + 10;
     private static final Pattern POINT = Pattern.compile("trial_(0|[1-9][0-9]?)(.*)");
 
     static final class Profile {
@@ -63,9 +63,12 @@ final class TestArchive {
                     if (value instanceof Integer) {
                         data.writeByte(1);
                         data.writeInt((Integer) value);
-                    } else {
+                    } else if (value instanceof Boolean) {
                         data.writeByte(2);
                         data.writeBoolean((Boolean) value);
+                    } else {
+                        data.writeByte(3);
+                        data.writeUTF((String) value);
                     }
                 }
                 if (payload.size() > MAX_BYTES) throw new IOException("Archivio troppo grande.");
@@ -97,7 +100,8 @@ final class TestArchive {
     private static List<Profile> decode(byte[] payload) throws IOException {
         DataInputStream data = new DataInputStream(new ByteArrayInputStream(payload));
         if (data.readInt() != MAGIC) throw invalid();
-        if (data.readInt() != VERSION) throw new IOException("Versione archivio non supportata.");
+        int version = data.readInt();
+        if (version != 1 && version != VERSION) throw new IOException("Versione archivio non supportata.");
         int profiles = count(data, 1, payload.length / 9);
         List<Profile> result = new ArrayList<>();
         for (int i = 0; i < profiles; i++) {
@@ -114,6 +118,7 @@ final class TestArchive {
                     Object value;
                     if (kind == 1) value = data.readInt();
                     else if (kind == 2) value = data.readBoolean();
+                    else if (kind == 3 && version >= 2) value = data.readUTF();
                     else throw invalid();
                     if (!validField(key, value) || test.values.put(key, value) != null) throw invalid();
                 }
@@ -132,6 +137,11 @@ final class TestArchive {
     }
 
     private static boolean validField(String key, Object value) {
+        if (key.equals(SessionMetrics.STEP)) return Integer.valueOf(2).equals(value) || Integer.valueOf(6).equals(value);
+        if (key.equals(SessionMetrics.DATE)) return validText(value, 32) && SessionCsv.timestamp((String) value) > 0;
+        if (key.equals(SessionMetrics.DEVICE)) return validText(value, 160);
+        if (key.equals(SessionMetrics.SYMPTOMS) || key.equals(SessionMetrics.THERAPY)
+                || key.equals(SessionMetrics.CONDITIONS)) return validText(value, 1000);
         if (key.equals("guided_ear")) return integerBetween(value, 0, 1);
         if (key.equals("guided_position")) return integerBetween(value, 0, 2 * Signal.LOW_COUNT);
         if (key.equals("guided_position_0") || key.equals("guided_position_1")) {
@@ -148,12 +158,18 @@ final class TestArchive {
             case "_media_base":
             case "_media_max":
                 return integerBetween(value, 0, Integer.MAX_VALUE);
+            case "_device":
+                return validText(value, 160);
             case "_barely":
             case "_audible_at_minimum":
                 return value instanceof Boolean;
             default:
                 return false;
         }
+    }
+
+    private static boolean validText(Object value, int max) {
+        return value instanceof String && ((String) value).length() <= max;
     }
 
     private static boolean integerBetween(Object value, int min, int max) {

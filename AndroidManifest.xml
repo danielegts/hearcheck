@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="mobile.eaudiologia.tonibassi" android:versionCode="17" android:versionName="1.16">
+    package="mobile.eaudiologia.tonibassi" android:versionCode="18" android:versionName="1.17">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <application android:label="HearCheck" android:allowBackup="false"

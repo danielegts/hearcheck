@@ -2,6 +2,8 @@ package com.danielegts.hearcheck;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.app.TimePickerDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
@@ -39,9 +41,15 @@ import android.widget.TextView;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.io.OutputStream;
+import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -50,6 +58,7 @@ import java.util.Set;
 public final class HearCheckActivity extends Activity {
     private static final int EXPORT_ZIP = 31;
     private static final int IMPORT_ZIP = 32;
+    private static final int IMPORT_CSV = 33;
     private static final int MISSING = Integer.MIN_VALUE;
     private static final int NO_RESPONSE = Integer.MAX_VALUE;
     private static final int REFERENCE_START = -42;
@@ -91,6 +100,8 @@ public final class HearCheckActivity extends Activity {
     private TextView status;
     private Chart chart;
     private TextView chartLegend;
+    private TextView baselineWarning;
+    private Button protocolButton;
     private Button heard;
     private Button unheard;
     private Button barely;
@@ -166,12 +177,16 @@ public final class HearCheckActivity extends Activity {
                 + "a quella configurazione e non clinicamente calibrati.");
         profileButton = button(profileTitle(), this::showProfiles);
         button("Impostazioni", this::showFrequencySettings);
+        protocolButton = button("", this::selectProtocol);
+        button("Storico e confronti", this::showHistory);
         runButton = button("", this::showRuns);
         newRunButton = button("Nuova prova", this::newRun);
         volumeLabel = label("");
         label("Orecchio per la prova e il controllo a 440 Hz");
         addEarSelector();
         routeLabel = label("Uscita audio rilevata quando parte il tono.");
+        baselineWarning = label("");
+        baselineWarning.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         trialLabel = label("");
         trialLabel.setTextSize(20);
         playButton = button("Avvia beep", this::startOrPlay);
@@ -179,8 +194,8 @@ public final class HearCheckActivity extends Activity {
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         LinearLayout answers = new LinearLayout(this);
         root.addView(answers);
-        unheard = answer(answers, "Non sento", () -> adjust(LEVEL_STEP));
-        heard = answer(answers, "Sento", () -> adjust(-LEVEL_STEP));
+        unheard = answer(answers, "Non sento", () -> adjust(protocolStep()));
+        heard = answer(answers, "Sento", () -> adjust(-protocolStep()));
         barely = button("Appena udibile", () -> {
             if (canAnswer()) save(false, false);
         });
@@ -201,6 +216,7 @@ public final class HearCheckActivity extends Activity {
         root.addView(archives);
         answer(archives, "Esporta ZIP", () -> pickArchive(EXPORT_ZIP));
         answer(archives, "Importa ZIP", () -> pickArchive(IMPORT_ZIP));
+        button("Importa CSV", () -> pickArchive(IMPORT_CSV));
         cancelTrial();
         updateTrial();
         updateVolume();
@@ -328,7 +344,9 @@ public final class HearCheckActivity extends Activity {
             list.addView(row);
             boolean current = index == run;
             CheckBox show = new CheckBox(this);
-            show.setText("Prova " + (index + 1) + (current ? " · aperta" : " · mostra nel grafico"));
+            String date = runResults(index).getString(SessionMetrics.DATE, "");
+            show.setText("Prova " + (index + 1) + (current ? " · aperta" : " · mostra nel grafico")
+                    + (date.isEmpty() ? "" : " · " + date.substring(0, 10)));
             show.setChecked(current || profiles.getBoolean(shownRunKey(index), false));
             show.setEnabled(!current);
             if (!current) {
@@ -434,6 +452,7 @@ public final class HearCheckActivity extends Activity {
             return;
         }
         displayRun(next);
+        results.edit().putString(SessionMetrics.DATE, SessionCsv.date(System.currentTimeMillis())).apply();
         status.setText("Nuova prova. Riproduci il primo tono.");
     }
 
@@ -588,6 +607,9 @@ public final class HearCheckActivity extends Activity {
 
     private void updateTrial() {
         boolean complete = position == FREQUENCY_COUNT;
+        protocolButton.setText("Protocollo · " + protocolStep() + " dB");
+        protocolButton.setEnabled(profileId != 0);
+        updateBaselineWarning(playbackStarted ? routedDevice : null);
         playButton.setText(complete ? "Nuova prova completa" : "Avvia beep");
         runButton.setVisibility(profileId != 0 || hasSavedResults() ? View.VISIBLE : View.GONE);
         newRunButton.setVisibility(profileId == 0 || complete ? View.GONE : View.VISIBLE);
@@ -668,7 +690,10 @@ public final class HearCheckActivity extends Activity {
                 || key == KeyEvent.KEYCODE_VOLUME_MUTE;
         if (adjustsVolume && player != null) cancelTrial();
         boolean handled = super.dispatchKeyEvent(event);
-        if (adjustsVolume) handler.post(this::updateVolume);
+        if (adjustsVolume) handler.post(() -> {
+            updateVolume();
+            updateBaselineWarning(null);
+        });
         return handled;
     }
 
@@ -716,6 +741,7 @@ public final class HearCheckActivity extends Activity {
             playedLevel = toneLevel;
             baseVolume = volume;
             playedVolume = volume;
+            if (!reference) updateBaselineWarning(null);
             status.setText("Preparazione del tono…");
             routeLabel.setText("Rilevamento dell’uscita audio…");
             playbackDeadline = SystemClock.uptimeMillis() + 5000;
@@ -810,6 +836,7 @@ public final class HearCheckActivity extends Activity {
             return false;
         }
         routedDevice = device;
+        if (!referenceTone) updateBaselineWarning(device);
         int channels = 0;
         for (int count : device.getChannelCounts()) channels = Math.max(channels, count);
         routeLabel.setText("Uscita Android · " + device.getProductName()
@@ -909,7 +936,17 @@ public final class HearCheckActivity extends Activity {
     private void save(boolean noResponse, boolean atMinimum) {
         int answered = recordedFrequencies() | (1 << (heardTrial / 2));
         int next = Signal.nextEnabledPosition(position + 1, enabledFrequencies(), answered);
-        boolean saved = results.edit().putInt(key(heardTrial), noResponse ? NO_RESPONSE : playedLevel)
+        SharedPreferences.Editor save = results.edit();
+        if (!hasSavedResults() && !results.contains(SessionMetrics.DATE)) {
+            save.putString(SessionMetrics.DATE, SessionCsv.date(System.currentTimeMillis()));
+        }
+        if (routedDevice != null) {
+            String device = audioIdentity(routedDevice);
+            save.putString(key(heardTrial) + "_device", device);
+        } else {
+            save.remove(key(heardTrial) + "_device");
+        }
+        boolean saved = save.putInt(key(heardTrial), noResponse ? NO_RESPONSE : playedLevel)
                 .putBoolean(key(heardTrial) + "_barely", !noResponse && !atMinimum)
                 .putBoolean(key(heardTrial) + "_audible_at_minimum", atMinimum)
                 .putInt(key(heardTrial) + "_limit", Signal.limit(heardTrial / 2))
@@ -937,7 +974,9 @@ public final class HearCheckActivity extends Activity {
     }
 
     private void share() {
-        StringBuilder csv = new StringBuilder("frequenza_hz,orecchio,risposta,livello_dbfs,volume_media,volume_media_max,calibrazione,volume_media_base,profilo_cuffie,prova\n");
+        StringBuilder csv = new StringBuilder(SessionMetrics.LEGACY_HEADER)
+                .append(SessionMetrics.EXTRA_HEADER).append('\n');
+        Map<String, ?> metadata = results.getAll();
         for (int trial = 0; trial < Signal.HZ.length * 2; trial++) {
             int result = results.getInt(key(trial), MISSING);
             if (result == MISSING) continue;
@@ -950,11 +989,232 @@ public final class HearCheckActivity extends Activity {
                     .append(results.getInt(key(trial) + "_media_max", 0))
                     .append(",relativa_non_clinicamente_calibrata,")
                     .append(results.getInt(key(trial) + "_media_base", results.getInt(key(trial) + "_media", 0)))
-                    .append(',').append(csvProfileName()).append(',').append(run + 1).append('\n');
+                    .append(',').append(csvProfileName()).append(',').append(run + 1)
+                    .append(',').append(SessionCsv.quote(SessionMetrics.text(metadata, SessionMetrics.DATE)))
+                    .append(',').append(SessionCsv.quote(SessionMetrics.device(metadata, trial)))
+                    .append(',').append(protocolStep())
+                    .append(',').append(SessionCsv.quote(SessionMetrics.text(metadata, SessionMetrics.SYMPTOMS)))
+                    .append(',').append(SessionCsv.quote(SessionMetrics.text(metadata, SessionMetrics.THERAPY)))
+                    .append(',').append(SessionCsv.quote(SessionMetrics.text(metadata, SessionMetrics.CONDITIONS)))
+                    .append('\n');
         }
         Intent intent = new Intent(Intent.ACTION_SEND).setType("text/csv")
                 .putExtra(Intent.EXTRA_TEXT, csv.toString());
         startActivity(Intent.createChooser(intent, "Condividi risultati"));
+    }
+
+    private int protocolStep() {
+        return results.getInt(SessionMetrics.STEP, LEVEL_STEP);
+    }
+
+    private void selectProtocol() {
+        stopTrial();
+        if (hasSavedResults()) {
+            new AlertDialog.Builder(this).setTitle("Protocollo della sessione")
+                    .setMessage("Questa prova usa il passo di " + protocolStep() + " dB. Crea una nuova prova per cambiarlo.")
+                    .setPositiveButton("Chiudi", null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Passo della prova")
+                .setSingleChoiceItems(new String[]{"Compatibile 1.16 · 6 dB", "Risoluzione fine · 2 dB"},
+                        protocolStep() == 2 ? 1 : 0, (dialog, which) -> {
+                            results.edit().putInt(SessionMetrics.STEP, which == 0 ? 6 : 2).apply();
+                            dialog.dismiss();
+                            updateTrial();
+                        })
+                .setNegativeButton("Annulla", null).show();
+    }
+
+    private SessionReview.Record session(int profile, int index) {
+        return new SessionReview.Record(profile, index, profileName(profile), runResults(profile, index).getAll());
+    }
+
+    private List<SessionReview.Record> sessions() {
+        List<SessionReview.Record> entries = new ArrayList<>();
+        for (int profile = 0; profile <= profiles.getInt("profile_count", 0); profile++) {
+            for (int index : availableRuns(profile)) {
+                SessionReview.Record record = session(profile, index);
+                for (int trial = 0; trial < FREQUENCY_COUNT * 2; trial++) {
+                    if (record.data.containsKey(key(trial))) {
+                        entries.add(record);
+                        break;
+                    }
+                }
+            }
+        }
+        return entries;
+    }
+
+    private SessionReview.Record baseline() {
+        int profile = profiles.getInt("baseline_profile", -1);
+        int index = profiles.getInt("baseline_run", -1);
+        if (profile < 0 || index < 0 || !availableRuns(profile).contains(index)) return null;
+        return session(profile, index);
+    }
+
+    private void selectBaseline() {
+        List<SessionReview.Record> entries = sessions();
+        String[] labels = new String[entries.size() + 1];
+        labels[0] = "Nessuna baseline";
+        for (int i = 0; i < entries.size(); i++) labels[i + 1] = entries.get(i).title();
+        new AlertDialog.Builder(this).setTitle("Scegli una baseline")
+                .setItems(labels, (dialog, which) -> {
+                    SharedPreferences.Editor change = profiles.edit();
+                    if (which == 0) change.remove("baseline_profile").remove("baseline_run");
+                    else {
+                        SessionReview.Record chosen = entries.get(which - 1);
+                        change.putInt("baseline_profile", chosen.profile).putInt("baseline_run", chosen.run);
+                    }
+                    change.apply();
+                    updateBaselineWarning(null);
+                    showHistory();
+                })
+                .setNegativeButton("Annulla", null).show();
+    }
+
+    private void showHistory() {
+        stopTrial();
+        SessionReview.Record before = baseline();
+        SessionReview.Record current = session(profileId, run);
+        List<SessionReview.Record> history = sessions();
+        String[] items = {"Sessioni salvate (" + history.size() + ")", "Scegli baseline",
+                "Confronto numerico e indicatori", "Grafico asimmetria", "Andamento nel tempo", "Annotazioni"};
+        new AlertDialog.Builder(this).setTitle("Storico e confronti")
+                .setItems(items, (dialog, which) -> {
+                    switch (which) {
+                        case 0: showSavedSessions(history); break;
+                        case 1: selectBaseline(); break;
+                        case 2:
+                            if (before == null) selectBaseline();
+                            else SessionReview.compare(this, before, current);
+                            break;
+                        case 3: SessionReview.asymmetry(this, current); break;
+                        case 4: SessionReview.timeline(this, profileId, history); break;
+                        case 5:
+                            if (profileId != 0 || hasSavedResults()) editNotes(current);
+                            else status.setText("Seleziona una prova per annotarla.");
+                            break;
+                        default: break;
+                    }
+                })
+                .setNeutralButton(before == null ? "Baseline assente" : "Baseline: prova " + (before.run + 1),
+                        (dialog, which) -> selectBaseline())
+                .setNegativeButton("Chiudi", null).show();
+    }
+
+    private void showSavedSessions(List<SessionReview.Record> entries) {
+        String[] labels = new String[entries.size()];
+        for (int i = 0; i < entries.size(); i++) labels[i] = entries.get(i).title();
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Sessioni salvate");
+        if (entries.isEmpty()) dialog.setMessage("Nessuna sessione registrata.");
+        else dialog.setItems(labels, (list, which) -> {
+            SessionReview.Record record = entries.get(which);
+            String symptoms = SessionMetrics.text(record.data, SessionMetrics.SYMPTOMS);
+            String therapy = SessionMetrics.text(record.data, SessionMetrics.THERAPY);
+            String conditions = SessionMetrics.text(record.data, SessionMetrics.CONDITIONS);
+            new AlertDialog.Builder(this).setTitle(record.title())
+                    .setMessage("Sintomi: " + symptoms + "\nTerapia: " + therapy + "\nCondizioni: " + conditions)
+                    .setPositiveButton("Apri", (details, action) -> {
+                        if (profileId != record.profile) switchProfile(record.profile);
+                        profiles.edit().putInt("active_run_" + profileId, record.run).apply();
+                        displayRun(record.run);
+                    })
+                    .setNeutralButton("Annota", (details, action) -> editNotes(record))
+                    .setNegativeButton("Chiudi", null).show();
+        });
+        dialog.setNegativeButton("Chiudi", null).show();
+    }
+
+    private void editNotes(SessionReview.Record record) {
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(16), 0, dp(16), 0);
+        long[] recordedAt = {record.time};
+        if (record.time == 0) {
+            Button date = new Button(this);
+            date.setText("Imposta data e ora della prova precedente");
+            fields.addView(date);
+            date.setOnClickListener(view -> pickRecordedDate(date, recordedAt));
+        }
+        EditText symptoms = noteField(fields, "Sintomi", SessionMetrics.text(record.data, SessionMetrics.SYMPTOMS));
+        EditText therapy = noteField(fields, "Terapia", SessionMetrics.text(record.data, SessionMetrics.THERAPY));
+        EditText conditions = noteField(fields, "Condizioni di misurazione", SessionMetrics.text(record.data, SessionMetrics.CONDITIONS));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(fields);
+        new AlertDialog.Builder(this).setTitle("Annotazioni per la prova " + (record.run + 1))
+                .setView(scroll).setNegativeButton("Annulla", null)
+                .setPositiveButton("Salva", (dialog, which) -> {
+                    SharedPreferences.Editor editor = runResults(record.profile, record.run).edit()
+                            .putString(SessionMetrics.SYMPTOMS, symptoms.getText().toString())
+                            .putString(SessionMetrics.THERAPY, therapy.getText().toString())
+                            .putString(SessionMetrics.CONDITIONS, conditions.getText().toString());
+                    if (record.time == 0 && recordedAt[0] > 0) {
+                        editor.putString(SessionMetrics.DATE, SessionCsv.date(recordedAt[0]));
+                    }
+                    editor.apply();
+                }).show();
+    }
+
+    private void pickRecordedDate(Button button, long[] recordedAt) {
+        Calendar value = Calendar.getInstance();
+        if (recordedAt[0] > 0) value.setTimeInMillis(recordedAt[0]);
+        new DatePickerDialog(this, (picker, year, month, day) -> {
+            value.set(year, month, day);
+            new TimePickerDialog(this, (clock, hour, minute) -> {
+                value.set(Calendar.HOUR_OF_DAY, hour);
+                value.set(Calendar.MINUTE, minute);
+                value.set(Calendar.SECOND, 0);
+                value.set(Calendar.MILLISECOND, 0);
+                recordedAt[0] = value.getTimeInMillis();
+                button.setText(DateFormat.getDateTimeInstance().format(new Date(recordedAt[0])));
+            }, value.get(Calendar.HOUR_OF_DAY), value.get(Calendar.MINUTE), true).show();
+        }, value.get(Calendar.YEAR), value.get(Calendar.MONTH), value.get(Calendar.DAY_OF_MONTH)).show();
+    }
+
+    private EditText noteField(LinearLayout parent, String title, String value) {
+        TextView label = new TextView(this);
+        label.setText(title);
+        parent.addView(label);
+        EditText field = new EditText(this);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1000)});
+        field.setText(value);
+        parent.addView(field);
+        return field;
+    }
+
+    private String audioIdentity(AudioDeviceInfo device) {
+        String identity = device.getType() + " · " + device.getProductName();
+        return identity.substring(0, Math.min(identity.length(), 160));
+    }
+
+    private void updateBaselineWarning(AudioDeviceInfo device) {
+        if (baselineWarning == null) return;
+        SessionReview.Record before = baseline();
+        if (before == null || position >= FREQUENCY_COUNT) {
+            baselineWarning.setVisibility(View.GONE);
+            return;
+        }
+        StringBuilder text = new StringBuilder("Baseline · ").append(before.title());
+        int trial = selectedTrial();
+        int expected = SessionMetrics.baseVolume(before.data, trial);
+        int expectedMax = SessionMetrics.number(before.data, key(trial) + "_media_max", -1);
+        int volume = playbackStarted ? baseVolume : audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        if (expected > 0 && (volume != expected || (expectedMax > 0 && expectedMax != max))) {
+            text.append("\nVolume Android diverso dalla baseline · previsto ").append(expected)
+                    .append('/').append(expectedMax > 0 ? String.valueOf(expectedMax) : "?");
+        }
+        String baselineDevice = SessionMetrics.device(before.data, trial);
+        if (before.profile != profileId) text.append("\nProfilo cuffie diverso dalla baseline.");
+        if (device != null && !baselineDevice.isEmpty() && !baselineDevice.equals(audioIdentity(device))) {
+            text.append("\nUscita audio diversa dalla baseline.");
+        } else if (baselineDevice.isEmpty()) {
+            text.append("\nUscita della baseline non registrata per questo tono.");
+        }
+        if (expected <= 0) text.append("\nVolume della baseline non registrato per questo tono.");
+        baselineWarning.setText(text);
+        baselineWarning.setVisibility(View.VISIBLE);
     }
 
     private void pickArchive(int request) {
@@ -967,9 +1227,14 @@ public final class HearCheckActivity extends Activity {
                 return;
             }
             picker.setType("application/zip").putExtra(Intent.EXTRA_TITLE, "HearCheck-prove.zip");
-        } else {
+        } else if (request == IMPORT_ZIP) {
             picker.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,
                     new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        } else {
+            picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            picker.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[]{"text/csv", "text/comma-separated-values", "text/plain",
+                            "application/vnd.ms-excel", "application/octet-stream"});
         }
         try {
             startActivityForResult(picker, request);
@@ -980,9 +1245,22 @@ public final class HearCheckActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (request == EXPORT_ZIP) exportArchive(data.getData());
-        else if (request == IMPORT_ZIP) importArchive(data.getData());
+        if (result != RESULT_OK || data == null) return;
+        if (request == IMPORT_CSV) {
+            ArrayList<Uri> sources = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    Uri uri = data.getClipData().getItemAt(i).getUri();
+                    if (uri != null) sources.add(uri);
+                }
+            } else if (data.getData() != null) {
+                sources.add(data.getData());
+            }
+            if (!sources.isEmpty()) importCsv(sources);
+        } else if (data.getData() != null) {
+            if (request == EXPORT_ZIP) exportArchive(data.getData());
+            else if (request == IMPORT_ZIP) importArchive(data.getData());
+        }
     }
 
     private List<TestArchive.Profile> archiveSnapshot() {
@@ -1031,58 +1309,115 @@ public final class HearCheckActivity extends Activity {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new IOException("Provider returned no stream.");
                 List<TestArchive.Profile> imported = TestArchive.read(in);
-                runOnUiThread(() -> storeImportedTests(imported));
+                runOnUiThread(() -> storeImportedTests(imported, false));
             } catch (IOException | SecurityException exception) {
                 runOnUiThread(() -> status.setText("Impossibile leggere lo ZIP. Seleziona un archivio HearCheck valido."));
             }
-        }, "HearCheck import").start();
+        }, "HearCheck ZIP import").start();
     }
 
-    private void storeImportedTests(List<TestArchive.Profile> imported) {
+    private void importCsv(List<Uri> sources) {
+        new Thread(() -> {
+            Map<String, TestArchive.Profile> grouped = new LinkedHashMap<>();
+            try {
+                for (Uri source : sources) {
+                    try (InputStream in = getContentResolver().openInputStream(source)) {
+                        if (in == null) throw new IOException("Provider returned no stream.");
+                        for (TestArchive.Profile profile : SessionCsv.read(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                            TestArchive.Profile combined = grouped.get(profile.name);
+                            if (combined == null) grouped.put(profile.name, profile);
+                            else combined.tests.addAll(profile.tests);
+                        }
+                    }
+                }
+                List<TestArchive.Profile> imported = new ArrayList<>(grouped.values());
+                runOnUiThread(() -> chooseCsvDestination(imported));
+            } catch (IOException | SecurityException exception) {
+                runOnUiThread(() -> status.setText("Almeno un CSV non è valido. Nessuna prova importata."));
+            }
+        }, "HearCheck CSV import").start();
+    }
+
+    private void chooseCsvDestination(List<TestArchive.Profile> imported) {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this).setTitle("Dove importare le prove CSV?")
+                .setItems(new String[]{"Crea profili separati",
+                        "Aggiungi ai profili omonimi (stesse cuffie e collegamento)"},
+                        (dialog, which) -> storeImportedTests(imported, which == 1))
+                .setNegativeButton("Annulla", null).show();
+    }
+
+    private void storeImportedTests(List<TestArchive.Profile> imported, boolean merge) {
         if (isFinishing() || isDestroyed()) return;
         stopTrial();
         int count = profiles.getInt("profile_count", 0);
         Set<String> names = new HashSet<>();
-        for (int id = 1; id <= count; id++) names.add(profileName(id).toLowerCase(Locale.ROOT));
+        Map<String, Integer> existing = new LinkedHashMap<>();
+        for (int id = 1; id <= count; id++) {
+            String normalized = profileName(id).toLowerCase(Locale.ROOT);
+            names.add(normalized);
+            existing.put(normalized, id);
+        }
 
         SharedPreferences.Editor catalog = profiles.edit();
         ArrayList<SharedPreferences> written = new ArrayList<>();
         int id = count;
+        int selectedProfile = -1;
+        int selectedRun = -1;
+        Map<Integer, Integer> lastRuns = new LinkedHashMap<>();
         for (TestArchive.Profile profile : imported) {
-            id++;
-            String name = profile.name;
-            int suffix = 2;
-            while (!names.add(name.toLowerCase(Locale.ROOT))) {
-                String tag = " (" + suffix++ + ")";
-                int end = Math.min(profile.name.length(), 120 - tag.length());
-                name = profile.name.substring(0, end) + tag;
+            Integer matching = merge ? existing.get(profile.name.toLowerCase(Locale.ROOT)) : null;
+            int destination;
+            int index;
+            if (matching == null) {
+                destination = ++id;
+                String name = profile.name;
+                int suffix = 2;
+                while (!names.add(name.toLowerCase(Locale.ROOT))) {
+                    String tag = " (" + suffix++ + ")";
+                    int end = Math.min(profile.name.length(), 120 - tag.length());
+                    name = profile.name.substring(0, end) + tag;
+                }
+                catalog.putString("profile_name_" + destination, name);
+                index = 0;
+            } else {
+                destination = matching;
+                Integer last = lastRuns.get(destination);
+                index = (last == null ? profiles.getInt("last_run_" + destination, 0) : last) + 1;
             }
-            catalog.putString("profile_name_" + id, name);
-            catalog.putInt("last_run_" + id, profile.tests.size() - 1);
-            int index = 0;
+            if (selectedProfile == -1) {
+                selectedProfile = destination;
+                selectedRun = index;
+            }
+            int lastIndex = index + profile.tests.size() - 1;
+            lastRuns.put(destination, lastIndex);
+            catalog.putInt("last_run_" + destination, lastIndex);
             for (TestArchive.Test test : profile.tests) {
-                SharedPreferences target = runResults(id, index);
+                SharedPreferences target = runResults(destination, index);
                 written.add(target);
                 SharedPreferences.Editor copy = target.edit().clear();
                 for (Map.Entry<String, Object> field : test.values.entrySet()) {
                     Object value = field.getValue();
                     if (value instanceof Integer) copy.putInt(field.getKey(), (Integer) value);
-                    else copy.putBoolean(field.getKey(), (Boolean) value);
+                    else if (value instanceof Boolean) copy.putBoolean(field.getKey(), (Boolean) value);
+                    else copy.putString(field.getKey(), (String) value);
                 }
                 if (!copy.commit()) {
                     rollbackImport(written);
                     return;
                 }
-                catalog.putBoolean("shown_run_" + id + "_" + index, test.shown);
+                catalog.putBoolean("shown_run_" + destination + "_" + index, test.shown);
                 index++;
             }
         }
-        if (!catalog.putInt("profile_count", id).commit()) {
+        if (!catalog.putInt("profile_count", id)
+                .putInt("active_run_" + selectedProfile, selectedRun).commit()) {
             rollbackImport(written);
             return;
         }
-        switchProfile(count + 1);
-        status.setText("Importate " + written.size() + " prove in " + imported.size() + " profili.");
+        if (profileId == selectedProfile) displayRun(selectedRun);
+        else switchProfile(selectedProfile);
+        status.setText("Importate " + written.size() + " prove.");
     }
 
     private void rollbackImport(List<SharedPreferences> written) {
