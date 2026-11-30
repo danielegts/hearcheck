@@ -1,4 +1,4 @@
-package mobile.eaudiologia.low;
+package com.danielegts.hearcheck;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
@@ -20,9 +21,13 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.KeyEvent;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -33,7 +38,7 @@ import android.widget.TextView;
 
 import java.util.ArrayList;
 
-public final class LowActivity extends Activity {
+public final class HearCheckActivity extends Activity {
     private static final int MISSING = Integer.MIN_VALUE;
     private static final int NO_RESPONSE = Integer.MAX_VALUE;
     private static final int REFERENCE_START = -42;
@@ -45,6 +50,9 @@ public final class LowActivity extends Activity {
     private static final String SELECTED_EAR = "guided_ear";
     private static final int[] GRAPH_LEVELS = {-120, -96, -72, -48, -24, -6};
     private static final int[] EAR_COLOR = {0xff135795, 0xffa62f35};
+    private static final int[] HISTORY_COLORS = {
+            0xff286548, 0xff71368f, 0xff9b5100, 0xff007379, 0xff665200, 0xff5b526e
+    };
     private final Handler handler = new Handler(Looper.getMainLooper());
     private MediaPlayer player;
     private AudioManager audio;
@@ -71,6 +79,7 @@ public final class LowActivity extends Activity {
     private Button referenceButton;
     private TextView status;
     private Chart chart;
+    private TextView chartLegend;
     private Button heard;
     private Button unheard;
     private Button barely;
@@ -172,7 +181,10 @@ public final class LowActivity extends Activity {
         updateReferenceLabel();
         chart = new Chart();
         root.addView(chart, new LinearLayout.LayoutParams(-1, dp(230)));
-        label("Sinistro (cerchio blu) · destro (quadrato rosso) · × senza risposta al limite · ↑ udibile al minimo.");
+        label("Sinistro: cerchio e linea continua. Destro: quadrato e linea tratteggiata. "
+                + "× senza risposta al limite. ↑ udibile al minimo.");
+        chartLegend = label("");
+        refreshChart();
         button("Condividi risultati CSV", this::share);
         cancelTrial();
         updateTrial();
@@ -224,13 +236,17 @@ public final class LowActivity extends Activity {
 
     private void openRun(int selectedRun) {
         run = selectedRun;
-        String storage = profileId == 0 ? "relative_lf_v1" : "relative_lf_profile_" + profileId;
-        if (run != 0) storage += "_run_" + run;
-        results = getSharedPreferences(storage, MODE_PRIVATE);
+        results = runResults(selectedRun);
         int previous = results.getInt(LEGACY_POSITION, 0);
         ear = results.getInt(SELECTED_EAR, previous >= Signal.LOW_COUNT ? 1 : 0);
         position = positionForEar();
         level = initialLevel();
+    }
+
+    private SharedPreferences runResults(int index) {
+        String storage = profileId == 0 ? "relative_lf_v1" : "relative_lf_profile_" + profileId;
+        if (index != 0) storage += "_run_" + index;
+        return getSharedPreferences(storage, MODE_PRIVATE);
     }
 
     private void switchProfile(int id) {
@@ -243,84 +259,146 @@ public final class LowActivity extends Activity {
         updateReferenceLabel();
         routeLabel.setText("Uscita audio rilevata quando parte il tono.");
         updateTrial();
-        chart.invalidate();
+        refreshChart();
     }
 
     private String deletedRunKey(int index) {
         return "deleted_run_" + profileId + "_" + index;
     }
 
+    private String shownRunKey(int index) {
+        return "shown_run_" + profileId + "_" + index;
+    }
+
+    private int historyColor(int index) {
+        return HISTORY_COLORS[index % HISTORY_COLORS.length];
+    }
+
+    private ArrayList<Integer> availableRuns() {
+        ArrayList<Integer> indices = new ArrayList<>();
+        int last = profiles.getInt("last_run_" + profileId, 0);
+        for (int index = 0; index <= last; index++) {
+            if (!profiles.getBoolean(deletedRunKey(index), false)) indices.add(index);
+        }
+        return indices;
+    }
+
     private void showRuns() {
         stopTrial();
         if (profileId == 0) {
-            confirmDeleteRun();
+            confirmDeleteRun(0);
             return;
         }
-        int last = profiles.getInt("last_run_" + profileId, 0);
-        ArrayList<Integer> indices = new ArrayList<>();
-        ArrayList<String> labels = new ArrayList<>();
-        for (int index = 0; index <= last; index++) {
-            if (profiles.getBoolean(deletedRunKey(index), false)) continue;
-            indices.add(index);
-            labels.add("Prova " + (index + 1));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(4), dp(16), dp(4));
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Prove e grafico")
+                .setView(scroll)
+                .setPositiveButton("Chiudi", null)
+                .create();
+        for (int index : availableRuns()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            list.addView(row);
+            boolean current = index == run;
+            CheckBox show = new CheckBox(this);
+            show.setText("Prova " + (index + 1) + (current ? " · aperta" : " · mostra nel grafico"));
+            show.setChecked(current || profiles.getBoolean(shownRunKey(index), false));
+            show.setEnabled(!current);
+            if (!current) {
+                show.setTextColor(historyColor(index));
+                show.setOnCheckedChangeListener((button, checked) -> {
+                    profiles.edit().putBoolean(shownRunKey(index), checked).apply();
+                    refreshChart();
+                });
+            }
+            row.addView(show);
+            LinearLayout actions = new LinearLayout(this);
+            row.addView(actions);
+            if (!current) answer(actions, "Apri", () -> {
+                dialog.dismiss();
+                profiles.edit().putInt("active_run_" + profileId, index).apply();
+                displayRun(index);
+            });
+            answer(actions, "Elimina", () -> {
+                dialog.dismiss();
+                confirmDeleteRun(index);
+            });
         }
-        new AlertDialog.Builder(this)
-                .setTitle("Prove · " + profileName(profileId))
-                .setSingleChoiceItems(labels.toArray(new String[0]), indices.indexOf(run), (dialog, which) -> {
-                    dialog.dismiss();
-                    int selected = indices.get(which);
-                    profiles.edit().putInt("active_run_" + profileId, selected).apply();
-                    openRun(selected);
-                    earSelector.check(earSelector.getChildAt(ear).getId());
-                    updateReferenceLabel();
-                    updateTrial();
-                    chart.invalidate();
-                })
-                .setNeutralButton("Elimina prova corrente…", (dialog, which) -> confirmDeleteRun())
-                .setNegativeButton("Annulla", null)
-                .show();
+        dialog.show();
     }
 
-    private void confirmDeleteRun() {
+    private void confirmDeleteRun(int index) {
         new AlertDialog.Builder(this)
-                .setTitle(profileId == 0 ? "Eliminare i risultati precedenti?" : "Eliminare la prova " + (run + 1) + "?")
+                .setTitle(profileId == 0 ? "Eliminare i risultati precedenti?" : "Eliminare la prova " + (index + 1) + "?")
                 .setMessage("Verranno cancellati il grafico e le risposte di entrambi gli orecchi per questa prova.")
-                .setPositiveButton("Elimina", (dialog, which) -> deleteRun())
+                .setPositiveButton("Elimina", (dialog, which) -> deleteRun(index))
                 .setNegativeButton("Annulla", null)
                 .show();
     }
 
-    private void deleteRun() {
+    private void deleteRun(int index) {
         stopTrial();
         if (profileId == 0) {
             boolean cleared = results.edit().clear().commit();
-            openRun(0);
-            earSelector.check(earSelector.getChildAt(ear).getId());
-            updateReferenceLabel();
-            updateTrial();
-            chart.invalidate();
+            displayRun(0);
             status.setText(cleared ? "Risultati precedenti eliminati." : "Impossibile eliminare i risultati precedenti.");
             return;
         }
-        int last = profiles.getInt("last_run_" + profileId, 0);
-        int next = last;
-        while (next >= 0 && (next == run || profiles.getBoolean(deletedRunKey(next), false))) --next;
-        SharedPreferences.Editor edit = profiles.edit().putBoolean(deletedRunKey(run), true);
-        if (next < 0) {
-            next = last + 1;
-            edit.putInt("last_run_" + profileId, next);
+        SharedPreferences.Editor edit = profiles.edit().putBoolean(deletedRunKey(index), true)
+                .remove(shownRunKey(index));
+        int next = run;
+        if (index == run) {
+            ArrayList<Integer> remaining = availableRuns();
+            remaining.remove(Integer.valueOf(index));
+            if (remaining.isEmpty()) {
+                next = profiles.getInt("last_run_" + profileId, 0) + 1;
+                edit.putInt("last_run_" + profileId, next);
+            } else {
+                next = remaining.get(remaining.size() - 1);
+            }
+            edit.putInt("active_run_" + profileId, next);
         }
-        if (!edit.putInt("active_run_" + profileId, next).commit()) {
+        if (!edit.commit()) {
             status.setText("Impossibile eliminare la prova.");
             return;
         }
-        boolean cleared = results.edit().clear().commit();
-        openRun(next);
+        boolean cleared = runResults(index).edit().clear().commit();
+        if (index == run) displayRun(next);
+        else refreshChart();
+        status.setText(cleared ? "Prova eliminata." : "Prova rimossa dall’elenco. Android non ha confermato la cancellazione dei dati.");
+    }
+
+    private void displayRun(int index) {
+        openRun(index);
         earSelector.check(earSelector.getChildAt(ear).getId());
         updateReferenceLabel();
         updateTrial();
+        refreshChart();
+    }
+
+    private void refreshChart() {
+        ArrayList<Integer> overlays = new ArrayList<>();
+        SpannableStringBuilder legend = new SpannableStringBuilder();
+        if (profileId != 0) {
+            legend.append("Prova aperta ").append(Integer.toString(run + 1)).append(" · blu e rosso");
+            for (int index : availableRuns()) {
+                if (index == run || !profiles.getBoolean(shownRunKey(index), false)) continue;
+                overlays.add(index);
+                legend.append("   ");
+                int start = legend.length();
+                legend.append("● Prova ").append(Integer.toString(index + 1));
+                legend.setSpan(new ForegroundColorSpan(historyColor(index)), start, legend.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        chartLegend.setText(legend);
+        chartLegend.setVisibility(legend.length() > 0 ? View.VISIBLE : View.GONE);
+        chart.overlays = overlays;
         chart.invalidate();
-        status.setText(cleared ? "Prova eliminata." : "Prova rimossa dall’elenco. Android non ha confermato la cancellazione dei dati.");
     }
 
     private void newRun() {
@@ -332,11 +410,7 @@ public final class LowActivity extends Activity {
             status.setText("Impossibile iniziare una nuova prova.");
             return;
         }
-        openRun(next);
-        earSelector.check(earSelector.getChildAt(ear).getId());
-        updateReferenceLabel();
-        updateTrial();
-        chart.invalidate();
+        displayRun(next);
         status.setText("Nuova prova. Riproduci il primo tono.");
     }
 
@@ -734,7 +808,7 @@ public final class LowActivity extends Activity {
                 try {
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, baseVolume, 0);
                 } catch (SecurityException exception) {
-                    Log.w("ToniBassi", "Android ha rifiutato il ripristino del volume", exception);
+                    Log.w("HearCheck", "Android ha rifiutato il ripristino del volume", exception);
                     updateVolume();
                 }
             }
@@ -805,8 +879,8 @@ public final class LowActivity extends Activity {
         }
     }
 
-    private int storedLevel(int trial, int result) {
-        return result == NO_RESPONSE ? results.getInt(key(trial) + "_limit", PREVIOUS_LIMIT) : result;
+    private int storedLevel(SharedPreferences points, int trial, int result) {
+        return result == NO_RESPONSE ? points.getInt(key(trial) + "_limit", PREVIOUS_LIMIT) : result;
     }
 
     private void save(boolean noResponse, boolean atMinimum) {
@@ -828,7 +902,7 @@ public final class LowActivity extends Activity {
         }
         position = next;
         level = initialLevel();
-        chart.invalidate();
+        refreshChart();
         updateTrial();
         if (position < FREQUENCY_COUNT) play(false);
     }
@@ -848,7 +922,7 @@ public final class LowActivity extends Activity {
                     .append(result == NO_RESPONSE ? "nessuna_risposta_al_limite,"
                             : results.getBoolean(key(trial) + "_audible_at_minimum", false) ? "udibile_al_minimo,"
                             : results.getBoolean(key(trial) + "_barely", false) ? "appena_udibile," : "percepito,")
-                    .append(storedLevel(trial, result)).append(',')
+                    .append(storedLevel(results, trial, result)).append(',')
                     .append(results.getInt(key(trial) + "_media", 0)).append(',')
                     .append(results.getInt(key(trial) + "_media_max", 0))
                     .append(",relativa_non_clinicamente_calibrata,")
@@ -867,9 +941,11 @@ public final class LowActivity extends Activity {
 
     private final class Chart extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final DashPathEffect rightCurve = new DashPathEffect(new float[]{dp(5), dp(3)}, 0);
+        private ArrayList<Integer> overlays = new ArrayList<>();
 
         Chart() {
-            super(LowActivity.this);
+            super(HearCheckActivity.this);
             setContentDescription("Grafico per orecchio. I valori numerici sono disponibili nella condivisione CSV.");
         }
 
@@ -891,10 +967,12 @@ public final class LowActivity extends Activity {
                 paint.setColor(0xff22313a);
                 canvas.drawText(Integer.toString(level), dp(8), y + dp(4), paint);
             }
+            float[] xPositions = new float[Signal.HZ.length];
             float lastLabelRight = 0;
-            for (int i = 0; i < Signal.HZ.length; i++) {
+            for (int i = 0; i < xPositions.length; i++) {
                 float x = left + (right - left)
                         * (float) (Math.log(Signal.HZ[i] / 20) / Math.log(Signal.HZ[Signal.HZ.length - 1] / 20));
+                xPositions[i] = x;
                 String label = Signal.HZ[i] >= 1000 ? Signal.label(i).replaceFirst("000$", "k") : Signal.label(i);
                 float labelWidth = paint.measureText(label);
                 float labelLeft = x - labelWidth / 2;
@@ -903,24 +981,53 @@ public final class LowActivity extends Activity {
                     canvas.drawText(label, labelLeft, bottom + dp(20), paint);
                     lastLabelRight = labelLeft + labelWidth;
                 }
-                for (int channel = 0; channel < 2; channel++) {
-                    int value = results.getInt(key(i * 2 + channel), MISSING);
-                    if (value == MISSING) continue;
-                    float markerX = x + (channel == 0 ? -dp(4) : dp(4));
-                    float y = row(storedLevel(i * 2 + channel, value), top, bottom);
-                    float r = dp(3);
-                    paint.setColor(EAR_COLOR[channel]);
-                    if (value == NO_RESPONSE) {
-                        canvas.drawLine(markerX - r, y - r, markerX + r, y + r, paint);
-                        canvas.drawLine(markerX - r, y + r, markerX + r, y - r, paint);
-                    } else if (results.getBoolean(key(i * 2 + channel) + "_audible_at_minimum", false)) {
-                        canvas.drawLine(markerX - r, y + r, markerX, y - r, paint);
-                        canvas.drawLine(markerX, y - r, markerX + r, y + r, paint);
-                    } else if (channel == 0) {
-                        canvas.drawCircle(markerX, y, r, paint);
-                    } else {
-                        canvas.drawRect(markerX - r, y - r, markerX + r, y + r, paint);
-                    }
+            }
+            for (int index : overlays) {
+                int color = historyColor(index);
+                drawRun(canvas, runResults(index), xPositions, top, bottom, color, color, false);
+            }
+            drawRun(canvas, results, xPositions, top, bottom, EAR_COLOR[0], EAR_COLOR[1], true);
+        }
+
+        private void drawRun(Canvas canvas, SharedPreferences points, float[] positions,
+                float top, float bottom, int leftColor, int rightColor, boolean current) {
+            drawEar(canvas, points, positions, top, bottom, 0, leftColor, current);
+            drawEar(canvas, points, positions, top, bottom, 1, rightColor, current);
+            paint.setPathEffect(null);
+        }
+
+        private void drawEar(Canvas canvas, SharedPreferences points, float[] positions,
+                float top, float bottom, int channel, int color, boolean current) {
+            float previousX = Float.NaN;
+            float previousY = 0;
+            float radius = dp(current ? 4 : 3);
+            paint.setColor(color);
+            paint.setStrokeWidth(dp(current ? 2 : 1));
+            for (int frequency = 0; frequency < positions.length; frequency++) {
+                int trial = frequency * 2 + channel;
+                int value = points.getInt(key(trial), MISSING);
+                if (value == MISSING) continue;
+                float x = positions[frequency] + (channel == 0 ? -dp(3) : dp(3));
+                float y = row(storedLevel(points, trial, value), top, bottom);
+                boolean atMinimum = points.getBoolean(key(trial) + "_audible_at_minimum", false);
+                boolean measured = value != NO_RESPONSE && !atMinimum;
+                if (measured && !Float.isNaN(previousX)) {
+                    paint.setPathEffect(channel == 0 ? null : rightCurve);
+                    canvas.drawLine(previousX, previousY, x, y, paint);
+                    paint.setPathEffect(null);
+                }
+                previousX = measured ? x : Float.NaN;
+                previousY = y;
+                if (value == NO_RESPONSE) {
+                    canvas.drawLine(x - radius, y - radius, x + radius, y + radius, paint);
+                    canvas.drawLine(x - radius, y + radius, x + radius, y - radius, paint);
+                } else if (atMinimum) {
+                    canvas.drawLine(x - radius, y + radius, x, y - radius, paint);
+                    canvas.drawLine(x, y - radius, x + radius, y + radius, paint);
+                } else if (channel == 0) {
+                    canvas.drawCircle(x, y, radius, paint);
+                } else {
+                    canvas.drawRect(x - radius, y - radius, x + radius, y + radius, paint);
                 }
             }
         }

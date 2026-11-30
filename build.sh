@@ -23,8 +23,8 @@ if [[ -n "${JAVA_HOME:-}" ]]; then
 fi
 
 mkdir -p build/classes build/dex
-"$javac" --release 8 -cp "$platform" -d build/classes src/mobile/eaudiologia/low/*.java
-"$tools/d8" --lib "$platform" --min-api 23 --output build/dex build/classes/mobile/eaudiologia/low/*.class
+"$javac" --release 8 -cp "$platform" -d build/classes src/com/danielegts/hearcheck/*.java
+"$tools/d8" --lib "$platform" --min-api 23 --output build/dex build/classes/com/danielegts/hearcheck/*.class
 temporary_apk=build/unsigned-unaligned.apk
 "$tools/aapt2" link -I "$platform" --manifest AndroidManifest.xml -o "$temporary_apk"
 (cd build/dex && zip -q -0 ../unsigned-unaligned.apk classes.dex)
@@ -32,6 +32,6 @@ temporary_apk=build/unsigned-unaligned.apk
 rm "$temporary_apk"
 
 mkdir -p build/tests
-"$javac" -d build/tests src/mobile/eaudiologia/low/Signal.java tests/SignalCheck.java
-"$java" -cp build/tests mobile.eaudiologia.low.SignalCheck
+"$javac" -d build/tests src/com/danielegts/hearcheck/Signal.java tests/SignalCheck.java
+"$java" -cp build/tests com.danielegts.hearcheck.SignalCheck
 echo "Built build/hearcheck-unsigned.apk"

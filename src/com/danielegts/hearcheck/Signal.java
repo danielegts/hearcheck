@@ -1,4 +1,4 @@
-package mobile.eaudiologia.low;
+package com.danielegts.hearcheck;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
