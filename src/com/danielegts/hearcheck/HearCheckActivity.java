@@ -13,6 +13,7 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaDataSource;
 import android.media.MediaPlayer;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,9 +37,19 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 public final class HearCheckActivity extends Activity {
+    private static final int EXPORT_ZIP = 31;
+    private static final int IMPORT_ZIP = 32;
     private static final int MISSING = Integer.MIN_VALUE;
     private static final int NO_RESPONSE = Integer.MAX_VALUE;
     private static final int REFERENCE_START = -42;
@@ -186,6 +197,10 @@ public final class HearCheckActivity extends Activity {
         chartLegend = label("");
         refreshChart();
         button("Condividi risultati CSV", this::share);
+        LinearLayout archives = new LinearLayout(this);
+        root.addView(archives);
+        answer(archives, "Esporta ZIP", () -> pickArchive(EXPORT_ZIP));
+        answer(archives, "Importa ZIP", () -> pickArchive(IMPORT_ZIP));
         cancelTrial();
         updateTrial();
         updateVolume();
@@ -244,7 +259,11 @@ public final class HearCheckActivity extends Activity {
     }
 
     private SharedPreferences runResults(int index) {
-        String storage = profileId == 0 ? "relative_lf_v1" : "relative_lf_profile_" + profileId;
+        return runResults(profileId, index);
+    }
+
+    private SharedPreferences runResults(int profile, int index) {
+        String storage = profile == 0 ? "relative_lf_v1" : "relative_lf_profile_" + profile;
         if (index != 0) storage += "_run_" + index;
         return getSharedPreferences(storage, MODE_PRIVATE);
     }
@@ -275,10 +294,14 @@ public final class HearCheckActivity extends Activity {
     }
 
     private ArrayList<Integer> availableRuns() {
+        return availableRuns(profileId);
+    }
+
+    private ArrayList<Integer> availableRuns(int profile) {
         ArrayList<Integer> indices = new ArrayList<>();
-        int last = profiles.getInt("last_run_" + profileId, 0);
+        int last = profiles.getInt("last_run_" + profile, 0);
         for (int index = 0; index <= last; index++) {
-            if (!profiles.getBoolean(deletedRunKey(index), false)) indices.add(index);
+            if (!profiles.getBoolean("deleted_run_" + profile + "_" + index, false)) indices.add(index);
         }
         return indices;
     }
@@ -932,6 +955,139 @@ public final class HearCheckActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_SEND).setType("text/csv")
                 .putExtra(Intent.EXTRA_TEXT, csv.toString());
         startActivity(Intent.createChooser(intent, "Condividi risultati"));
+    }
+
+    private void pickArchive(int request) {
+        stopTrial();
+        Intent picker = new Intent(request == EXPORT_ZIP ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        if (request == EXPORT_ZIP) {
+            if (archiveSnapshot().isEmpty()) {
+                status.setText("Nessuna prova con risultati da esportare.");
+                return;
+            }
+            picker.setType("application/zip").putExtra(Intent.EXTRA_TITLE, "HearCheck-prove.zip");
+        } else {
+            picker.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        }
+        try {
+            startActivityForResult(picker, request);
+        } catch (android.content.ActivityNotFoundException exception) {
+            status.setText("Selettore file Android non disponibile.");
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == EXPORT_ZIP) exportArchive(data.getData());
+        else if (request == IMPORT_ZIP) importArchive(data.getData());
+    }
+
+    private List<TestArchive.Profile> archiveSnapshot() {
+        List<TestArchive.Profile> snapshot = new ArrayList<>();
+        int count = profiles.getInt("profile_count", 0);
+        for (int id = 0; id <= count; id++) {
+            TestArchive.Profile item = new TestArchive.Profile(profileName(id));
+            for (int index : availableRuns(id)) {
+                Map<String, ?> saved = runResults(id, index).getAll();
+                boolean hasResults = false;
+                for (int trial = 0; trial < FREQUENCY_COUNT * 2; trial++) {
+                    if (saved.containsKey(key(trial))) {
+                        hasResults = true;
+                        break;
+                    }
+                }
+                if (!hasResults) continue;
+                TestArchive.Test test = new TestArchive.Test(profiles.getBoolean("shown_run_" + id + "_" + index, false));
+                test.values.putAll(saved);
+                item.tests.add(test);
+            }
+            if (!item.tests.isEmpty()) snapshot.add(item);
+        }
+        return snapshot;
+    }
+
+    private void exportArchive(Uri uri) {
+        List<TestArchive.Profile> snapshot = archiveSnapshot();
+        if (snapshot.isEmpty()) {
+            status.setText("Nessuna prova con risultati da esportare.");
+            return;
+        }
+        new Thread(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new IOException("Provider returned no stream.");
+                TestArchive.write(out, snapshot);
+                runOnUiThread(() -> status.setText("Prove esportate in ZIP."));
+            } catch (IOException | SecurityException exception) {
+                runOnUiThread(() -> status.setText("Impossibile esportare le prove."));
+            }
+        }, "HearCheck export").start();
+    }
+
+    private void importArchive(Uri uri) {
+        new Thread(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("Provider returned no stream.");
+                List<TestArchive.Profile> imported = TestArchive.read(in);
+                runOnUiThread(() -> storeImportedTests(imported));
+            } catch (IOException | SecurityException exception) {
+                runOnUiThread(() -> status.setText("Impossibile leggere lo ZIP. Seleziona un archivio HearCheck valido."));
+            }
+        }, "HearCheck import").start();
+    }
+
+    private void storeImportedTests(List<TestArchive.Profile> imported) {
+        if (isFinishing() || isDestroyed()) return;
+        stopTrial();
+        int count = profiles.getInt("profile_count", 0);
+        Set<String> names = new HashSet<>();
+        for (int id = 1; id <= count; id++) names.add(profileName(id).toLowerCase(Locale.ROOT));
+
+        SharedPreferences.Editor catalog = profiles.edit();
+        ArrayList<SharedPreferences> written = new ArrayList<>();
+        int id = count;
+        for (TestArchive.Profile profile : imported) {
+            id++;
+            String name = profile.name;
+            int suffix = 2;
+            while (!names.add(name.toLowerCase(Locale.ROOT))) {
+                String tag = " (" + suffix++ + ")";
+                int end = Math.min(profile.name.length(), 120 - tag.length());
+                name = profile.name.substring(0, end) + tag;
+            }
+            catalog.putString("profile_name_" + id, name);
+            catalog.putInt("last_run_" + id, profile.tests.size() - 1);
+            int index = 0;
+            for (TestArchive.Test test : profile.tests) {
+                SharedPreferences target = runResults(id, index);
+                written.add(target);
+                SharedPreferences.Editor copy = target.edit().clear();
+                for (Map.Entry<String, Object> field : test.values.entrySet()) {
+                    Object value = field.getValue();
+                    if (value instanceof Integer) copy.putInt(field.getKey(), (Integer) value);
+                    else copy.putBoolean(field.getKey(), (Boolean) value);
+                }
+                if (!copy.commit()) {
+                    rollbackImport(written);
+                    return;
+                }
+                catalog.putBoolean("shown_run_" + id + "_" + index, test.shown);
+                index++;
+            }
+        }
+        if (!catalog.putInt("profile_count", id).commit()) {
+            rollbackImport(written);
+            return;
+        }
+        switchProfile(count + 1);
+        status.setText("Importate " + written.size() + " prove in " + imported.size() + " profili.");
+    }
+
+    private void rollbackImport(List<SharedPreferences> written) {
+        for (SharedPreferences copy : written) copy.edit().clear().apply();
+        status.setText("Impossibile salvare l’importazione.");
     }
 
     @Override protected void onPause() {

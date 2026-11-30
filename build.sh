@@ -32,6 +32,7 @@ temporary_apk=build/unsigned-unaligned.apk
 rm "$temporary_apk"
 
 mkdir -p build/tests
-"$javac" -d build/tests src/com/danielegts/hearcheck/Signal.java tests/SignalCheck.java
+"$javac" -d build/tests src/com/danielegts/hearcheck/{Signal,TestArchive}.java tests/*.java
 "$java" -cp build/tests com.danielegts.hearcheck.SignalCheck
+"$java" -cp build/tests com.danielegts.hearcheck.ArchiveCheck
 echo "Built build/hearcheck-unsigned.apk"
